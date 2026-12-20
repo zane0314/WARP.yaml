@@ -20,3 +20,6 @@ ADMIN=
 
 # 可选：自定义落地节点 JSON 数组（支持 socks5 / vless Reality；配置后开启 Fail-Closed 强落地模式）
 CUSTOM_LANDING_JSON=
+
+# 可选：动态拉取自定义优选 IP:PORT 文本源（每行 IP:PORT#备注），追加到 MASQUE_H2 最前
+MASQUE_H2_FEED_URL=

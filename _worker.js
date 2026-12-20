@@ -1498,9 +1498,43 @@ async function fetchRemoteEndpoints(env, ua = "") {
  * @param {string} [ua] 访问者请求的 User-Agent（原样透传给上游；空串则上游请求不设置 UA 头）
  * @returns {Promise<object>} 本次请求使用的端点配置（永不为 null）
  */
+async function fetchCustomMasqueH2Feed(env) {
+    const raw = env && env.MASQUE_H2_FEED_URL ? String(env.MASQUE_H2_FEED_URL).trim() : "";
+    if (!raw) return [];
+    const urls = raw.split(",").map((u) => u.trim()).filter((u) => /^https?:\/\//i.test(u));
+    if (!urls.length) return [];
+    const seen = new Set();
+    const out = [];
+    await Promise.all(urls.map(async (u) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => { try { controller.abort(); } catch {} }, IPS_JSON_TIMEOUT_MS);
+        try {
+            const res = await fetch(u, { method: "GET", signal: controller.signal, cf: { cacheTtl: 60 } });
+            if (!res || !res.ok) return;
+            const text = await res.text();
+            for (const line of text.split(/\r?\n/)) {
+                const entry = line.split("#")[0].trim();
+                if (!entry || entry.startsWith("//")) continue;
+                if (!/^(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}$/.test(entry)) continue;
+                if (seen.has(entry)) continue;
+                seen.add(entry);
+                out.push(entry);
+            }
+        } catch {
+            // 拉取失败静默降级，不影响内置/远程端点
+        } finally {
+            clearTimeout(timer);
+        }
+    }));
+    return out;
+}
+
 async function resolveEndpoints(env, ua = "") {
     const base = isPlainObject(CFG.endpoints) ? CFG.endpoints : {};
-    const remote = await fetchRemoteEndpoints(env, ua);
+    const [remote, feedIps] = await Promise.all([
+        fetchRemoteEndpoints(env, ua),
+        fetchCustomMasqueH2Feed(env),
+    ]);
     const merged = { ...base, ...(remote || {}) };
     const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
     if (remote && hasOwn(remote, MASQUE_ENDPOINT_KEY)) {
@@ -1509,6 +1543,13 @@ async function resolveEndpoints(env, ua = "") {
         for (const protocol of [PROTOCOL_H2, PROTOCOL_H3]) {
             if (!hasOwn(remote, protocol)) delete merged[protocol];
         }
+    }
+    if (feedIps.length > 0) {
+        const cur = isPlainObject(merged[PROTOCOL_H2])
+            ? merged[PROTOCOL_H2]
+            : (isPlainObject(merged[MASQUE_ENDPOINT_KEY]) ? merged[MASQUE_ENDPOINT_KEY] : { ips: [], ports: [443] });
+        const curIps = Array.isArray(cur.ips) ? cur.ips : [];
+        merged[PROTOCOL_H2] = { ...cur, ips: [...feedIps, ...curIps] };
     }
     return merged;
 }
