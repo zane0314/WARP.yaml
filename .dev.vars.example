@@ -23,3 +23,6 @@ CUSTOM_LANDING_JSON=
 
 # 可选：动态拉取自定义优选 IP:PORT 文本源（每行 IP:PORT#备注），追加到 MASQUE_H2 最前
 MASQUE_H2_FEED_URL=
+
+# 可选：NAS 定时复测推送 4 地区 Top5 节点的独立鉴权 Token
+WARP_TOP_TOKEN=

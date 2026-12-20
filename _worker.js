@@ -75,6 +75,7 @@ const KV_AUTH_FAIL = "auth:fail:";
 // VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
 // v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
 const KV_VPNGATE = "vpngate:pool:v2";
+const KV_WARP_TOP = "warp:top:v1";
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
@@ -2255,6 +2256,172 @@ function renderCustomLandingProxy(node) {
     return `\n${lines.join("\n")}`;
 }
 
+function hasTopTokenAuth(request, env) {
+    if (!env || !env.WARP_TOP_TOKEN) return false;
+    const auth = request.headers.get("Authorization") || "";
+    const m = /^Bearer\s+(.+)$/i.exec(auth.trim());
+    if (!m) return false;
+    return safeEqual(m[1].trim(), String(env.WARP_TOP_TOKEN).trim());
+}
+
+function renderSingleWarpNode(wg, masque, item, name) {
+    const proto = String(item.protocol || PROTOCOL_AWG);
+    const ep = { ip: String(item.ip || "").trim(), port: Number(item.port) };
+    if (!ep.ip || !Number.isInteger(ep.port) || ep.port < 1 || ep.port > 65535) return "";
+    if (proto === PROTOCOL_H3) return GetMASQUEH3(masque, ep, name);
+    if (proto === PROTOCOL_H2) return GetMASQUEH2(masque, ep, name);
+    return GetAmneziaWG(wg, ep, name);
+}
+
+function fallbackWarpItems(endpoints, count = 5) {
+    const awg = expandEndpoints(PROTOCOL_AWG, endpoints, false);
+    return awg.slice(0, count).map((ep) => ({ protocol: PROTOCOL_AWG, ip: ep.ip, port: ep.port }));
+}
+
+function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoints) {
+    const regionsMap = (warpTop && isPlainObject(warpTop.regions)) ? warpTop.regions : {};
+    const proxyBlocks = [];
+    const landingNames = [];
+    const regionGroupsYaml = [];
+
+    for (const landing of customLandings) {
+        const rid = String(landing.id || "").toLowerCase();
+        const groupName = String(landing.group || `${landing.name}-WARP`);
+        const prefix = String(landing.prefix || rid.toUpperCase() || "W");
+        const rawList = Array.isArray(regionsMap[rid]) && regionsMap[rid].length > 0
+            ? regionsMap[rid]
+            : fallbackWarpItems(endpoints, 5);
+        const topList = rawList.slice(0, 5);
+        const warpNames = [];
+        for (let i = 0; i < topList.length; i++) {
+            const wName = `${prefix}-WARP-${i + 1}`;
+            const block = renderSingleWarpNode(wg, masque, topList[i], wName);
+            if (block) {
+                proxyBlocks.push(block);
+                warpNames.push(wName);
+            }
+        }
+        if (warpNames.length === 0) continue;
+
+        const landingWithDialer = { ...landing, dialerProxy: groupName };
+        proxyBlocks.push(renderCustomLandingProxy(landingWithDialer));
+        landingNames.push(String(landing.name));
+
+        regionGroupsYaml.push([
+            `  - name: ${JSON.stringify(groupName)}`,
+            "    type: url-test",
+            "    url: \"https://www.gstatic.com/generate_204\"",
+            "    interval: 180",
+            "    tolerance: 30",
+            `    proxies: [${warpNames.map((n) => JSON.stringify(n)).join(", ")}]`,
+        ].join("\n"));
+    }
+
+    if (landingNames.length === 0) {
+        throw new Error("no valid regional landing nodes");
+    }
+
+    const proxiesText = proxyBlocks.join("\n").trimEnd().replace(/^\n/, "");
+    const groupsBlock = [
+        "  - name: \"🏠 落地选择\"",
+        "    type: select",
+        `    proxies: [${landingNames.map((n) => JSON.stringify(n)).join(", ")}]`,
+        "  - name: \"GLOBAL\"",
+        "    type: select",
+        "    proxies: [\"🏠 落地选择\"]",
+        ...regionGroupsYaml,
+    ].join("\n");
+
+    const lines = String(MIHOMO_TEMPLATE).split("\n");
+    const out = [];
+    let skippingGroups = false;
+    for (const line of lines) {
+        if (skippingGroups) {
+            if (/^# -{10,}/.test(line) || /^rule-providers:/.test(line)) {
+                skippingGroups = false;
+                out.push(line);
+            }
+            continue;
+        }
+        if (/^\s*#/.test(line)) {
+            out.push(line);
+            continue;
+        }
+        if (line.trim() === "__PROXIES__") {
+            out.push(proxiesText);
+            continue;
+        }
+        if (line.trim() === "__VPNGATE_PROXIES__") {
+            continue;
+        }
+        if (line.trim() === "proxy-groups:") {
+            out.push("proxy-groups:");
+            out.push(groupsBlock);
+            out.push("");
+            skippingGroups = true;
+            continue;
+        }
+        out.push(line);
+    }
+    const result = out.join("\n");
+    const dataLines = result.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+    if (/__[A-Z0-9_]+__/.test(dataLines)) throw new Error("regional template not fully rendered");
+    return result;
+}
+
+async function handleWarpTopGet(env) {
+    const data = await kvJson(env, KV_WARP_TOP);
+    return json({ ok: true, data: data || null });
+}
+
+async function handleWarpTopPost(env, request) {
+    let payload = {};
+    try { payload = await request.json(); } catch { return json({ ok: false, error: "JSON 格式错误" }, 400); }
+    if (!payload || !isPlainObject(payload.regions)) {
+        return json({ ok: false, error: "缺少 regions 对象" }, 400);
+    }
+    const validProtos = new Set([PROTOCOL_AWG, PROTOCOL_H2, PROTOCOL_H3]);
+    const cleanRegions = {};
+    const counts = {};
+    for (const [rid, arr] of Object.entries(payload.regions)) {
+        if (!/^[a-z0-9_-]{1,16}$/i.test(rid) || !Array.isArray(arr)) continue;
+        const clean = [];
+        for (const item of arr) {
+            if (!item || typeof item !== "object") continue;
+            const ip = String(item.ip || "").trim();
+            const port = Number(item.port);
+            const protocol = validProtos.has(item.protocol) ? item.protocol : PROTOCOL_AWG;
+            const ms = Number.isFinite(Number(item.ms)) ? Math.round(Number(item.ms)) : null;
+            if (!ip || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+            clean.push({ protocol, ip, port, ms });
+            if (clean.length >= 10) break;
+        }
+        if (clean.length > 0) {
+            cleanRegions[rid.toLowerCase()] = clean;
+            counts[rid.toLowerCase()] = clean.length;
+        }
+    }
+    if (Object.keys(cleanRegions).length === 0) {
+        return json({ ok: false, error: "无有效地区节点数据" }, 400);
+    }
+    const existing = await kvJson(env, KV_WARP_TOP);
+    const mergedRegions = { ...((existing && isPlainObject(existing.regions)) ? existing.regions : {}), ...cleanRegions };
+    const record = { at: Date.now(), regions: mergedRegions };
+    await kvPutJson(env, KV_WARP_TOP, record);
+    return json({ ok: true, at: record.at, counts });
+}
+
+async function handleWarpCandidates(env, ua) {
+    const [wg, masque, endpoints] = await Promise.all([
+        kvJson(env, KV_WG),
+        kvJson(env, KV_MASQUE),
+        resolveEndpoints(env, ua),
+    ]);
+    if (!wg || !masque) return json({ ok: false, error: "WARP 凭证未初始化" }, 404);
+    const landings = loadCustomLandingNodes(env);
+    return json({ ok: true, wg, masque, endpoints, landings });
+}
+
 function renderLandingProxies(vpnGateNames, customNames = []) {
     const cNames = (Array.isArray(customNames) ? customNames : []).map((n) => String(n || "")).filter(Boolean);
     if (cNames.length > 0) {
@@ -3663,11 +3830,20 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
             // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
             const customLandingNodes = loadCustomLandingNodes(env);
-            const [vpnGateNodes, endpoints] = await Promise.all([
-                customLandingNodes.length > 0 ? Promise.resolve([]) : loadVPNGatePool(env),
-                resolveEndpoints(env, ua),
-            ]);
-            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, customLandingNodes);
+            const isRegionalMode = customLandingNodes.length > 0 && customLandingNodes.every((n) => n.id && n.group);
+            if (isRegionalMode) {
+                const [warpTop, endpoints] = await Promise.all([
+                    kvJson(env, KV_WARP_TOP),
+                    resolveEndpoints(env, ua),
+                ]);
+                body = renderRegionalMihomoConfig(wg, masque, customLandingNodes, warpTop, endpoints);
+            } else {
+                const [vpnGateNodes, endpoints] = await Promise.all([
+                    customLandingNodes.length > 0 ? Promise.resolve([]) : loadVPNGatePool(env),
+                    resolveEndpoints(env, ua),
+                ]);
+                body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, customLandingNodes);
+            }
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
@@ -3782,6 +3958,18 @@ export default {
 
                 if (pathname === "/api/login") {
                     return await handleLogin(request, env, host, ua);
+                }
+                if (pathname === "/api/warp-candidates") {
+                    if (method !== "GET") return json({ ok: false, error: "请用 GET" }, 405);
+                    if (!hasTopTokenAuth(request, env)) return json({ ok: false, error: "未授权" }, 401);
+                    return await handleWarpCandidates(env, ua);
+                }
+                if (pathname === "/api/warp-top") {
+                    const authed = hasTopTokenAuth(request, env) || requireAuth(request, env, host, ua);
+                    if (!authed) return json({ ok: false, error: "未授权" }, 401);
+                    if (method === "GET") return await handleWarpTopGet(env);
+                    if (method === "POST") return await handleWarpTopPost(env, request);
+                    return json({ ok: false, error: "请用 GET 或 POST" }, 405);
                 }
 
                 if (!requireAuth(request, env, host, ua)) {
