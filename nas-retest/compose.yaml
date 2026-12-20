@@ -1,0 +1,17 @@
+services:
+  nas-warp-retest:
+    image: nas-homebb-retest:local
+    container_name: nas-warp-retest
+    restart: unless-stopped
+    env_file:
+      - .env
+    entrypoint: ["python3", "/app/retest.py"]
+    volumes:
+      - ./app/retest.py:/app/retest.py:ro
+      - ./data:/data
+    networks:
+      - direct-net
+
+networks:
+  direct-net:
+    external: true
