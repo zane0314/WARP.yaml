@@ -37,7 +37,7 @@
 /* ------------------------------ 1. 常量 ------------------------------ */
 
 const DEFAULT_RAW_BASE =
-    "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
+    "https://raw.githubusercontent.com/zane0314/WARP.yaml/refs/heads/main/admin";
 
 // 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
 // 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
@@ -1152,23 +1152,25 @@ proxies:
 #    组名以 emoji 开头便于一眼区分用途；组名含 emoji 与空格，必须双引号（JSON.stringify 风格）。
 # ---------------------------------------------------------------------------
 proxy-groups:
-  # 主选择器：默认跟随「⚡ 自动选择」，也可手选具体节点或 DIRECT
+  # 落地出口（排第一位 + GLOBAL 绑定；配置 CUSTOM_LANDING_JSON 时为 Fail-Closed 强落地模式）
+  - name: "🏠 落地选择"
+    type: select
+    proxies: __LANDING_PROXIES__
+  # 全局模式强制绑定到 🏠 落地选择（绝不绕过落地直出 WARP）
+  - name: "GLOBAL"
+    type: select
+    proxies: ["🏠 落地选择"]
+  # WARP 前置载体（仅给落地节点 dialer-proxy 使用，已移除 DIRECT）
   - name: "🚀 节点选择"
     type: select
-    proxies: ["⚡ 自动选择", __NODE_NAMES__, DIRECT]
-  # 延迟自动测速：全部节点里挑当前最快的
+    proxies: ["⚡ 自动选择", __NODE_NAMES__]
+  # 延迟自动测速：全部 WARP 节点里挑当前最快的
   - name: "⚡ 自动选择"
     type: url-test
     url: "https://www.gstatic.com/generate_204"
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
-  # 住宅落地出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
-  # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
-  # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
-  - name: "🏠 落地选择"
-    type: select
-    proxies: __LANDING_PROXIES__
 
 # ---------------------------------------------------------------------------
 # 8. rule-providers（规则集在线拉取 + 本地缓存，无需内置大文件）
@@ -2170,7 +2172,53 @@ function renderNodeNames(nodeNames) {
  * @param {string[]} vpnGateNames 落地节点名列表
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
-function renderLandingProxies(vpnGateNames) {
+function loadCustomLandingNodes(env) {
+    if (!env || !env.CUSTOM_LANDING_JSON) return [];
+    try {
+        const arr = JSON.parse(String(env.CUSTOM_LANDING_JSON));
+        return Array.isArray(arr) ? arr.filter((x) => x && typeof x === "object" && x.name && x.type && x.server && x.port) : [];
+    } catch {
+        return [];
+    }
+}
+
+function renderCustomLandingProxy(node) {
+    const dialer = node.dialerProxy || "🚀 节点选择";
+    const lines = [
+        `  - name: ${JSON.stringify(String(node.name))}`,
+        `    type: ${JSON.stringify(String(node.type))}`,
+        `    server: ${JSON.stringify(String(node.server))}`,
+        `    port: ${Number(node.port)}`,
+    ];
+    if (node.type === "socks5") {
+        if (node.username) lines.push(`    username: ${JSON.stringify(String(node.username))}`);
+        if (node.password) lines.push(`    password: ${JSON.stringify(String(node.password))}`);
+        lines.push(`    udp: ${node.udp === false ? "false" : "true"}`);
+    } else if (node.type === "vless") {
+        lines.push(`    uuid: ${JSON.stringify(String(node.uuid || ""))}`);
+        if (node.network) lines.push(`    network: ${JSON.stringify(String(node.network))}`);
+        lines.push(`    tls: ${node.tls === false ? "false" : "true"}`);
+        lines.push(`    udp: ${node.udp === false ? "false" : "true"}`);
+        if (node.flow) lines.push(`    flow: ${JSON.stringify(String(node.flow))}`);
+        if (node.servername) lines.push(`    servername: ${JSON.stringify(String(node.servername))}`);
+        if (node.clientFingerprint) lines.push(`    client-fingerprint: ${JSON.stringify(String(node.clientFingerprint))}`);
+        if (node.realityOpts && node.realityOpts.publicKey) {
+            lines.push("    reality-opts:");
+            lines.push(`      public-key: ${JSON.stringify(String(node.realityOpts.publicKey))}`);
+            if (node.realityOpts.shortId) {
+                lines.push(`      short-id: ${JSON.stringify(String(node.realityOpts.shortId))}`);
+            }
+        }
+    }
+    lines.push(`    dialer-proxy: ${JSON.stringify(String(dialer))}`);
+    return `\n${lines.join("\n")}`;
+}
+
+function renderLandingProxies(vpnGateNames, customNames = []) {
+    const cNames = (Array.isArray(customNames) ? customNames : []).map((n) => String(n || "")).filter(Boolean);
+    if (cNames.length > 0) {
+        return `[${cNames.map((n) => JSON.stringify(n)).join(", ")}]`;
+    }
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
     const items = [JSON.stringify("🚀 节点选择")];
     for (const name of names) {
@@ -2201,10 +2249,10 @@ function renderLandingProxies(vpnGateNames) {
  *        vpnGateNames: VPN Gate 节点名列表，注入 __LANDING_PROXIES__
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
-function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [] }) {
+function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [], customLandingNames = [] }) {
     if (!proxies || !proxies.trim()) throw new Error("proxies block is empty");
     const names = renderNodeNames(nodeNames);
-    const landing = renderLandingProxies(vpnGateNames);
+    const landing = renderLandingProxies(vpnGateNames, customLandingNames);
     const gateBlock = (vpnGateProxies === null || vpnGateProxies === undefined ? "" : String(vpnGateProxies))
         .trimEnd()
         .replace(/^\n/, "");
@@ -2252,13 +2300,18 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
  */
-function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false) {
+function 生成完整配置(wg, masque, vpnGateNodes = [], endpoints = CFG.endpoints, includeIpv6 = false, customLandingNodes = []) {
     const { proxies, nodeNames } = 生成proxies(wg, masque, endpoints, includeIpv6);
+    const custom = Array.isArray(customLandingNodes) ? customLandingNodes : [];
+    const customLandingNames = custom.map((node) => String(node.name));
+    if (custom.length > 0) {
+        const vpnGateProxies = custom.map(renderCustomLandingProxy).join("\n");
+        return renderMihomoConfig(MIHOMO_TEMPLATE, { proxies, nodeNames, vpnGateProxies, vpnGateNames: [], customLandingNames });
+    }
     const gate = Array.isArray(vpnGateNodes) ? vpnGateNodes : [];
-    // 每个落地节点块自带前导 "\n"；用 "\n" 连接后相邻两块之间恰好是 1 个空行
     const vpnGateProxies = gate.map(renderVpnGateProxy).join("\n");
     const vpnGateNames = gate.map((node) => String(node.name));
-    return renderMihomoConfig(MIHOMO_TEMPLATE, { proxies, nodeNames, vpnGateProxies, vpnGateNames });
+    return renderMihomoConfig(MIHOMO_TEMPLATE, { proxies, nodeNames, vpnGateProxies, vpnGateNames, customLandingNames: [] });
 }
 
 /* ---------------------------------------------------------------------------
@@ -3568,11 +3621,12 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
             // YAML 订阅：并行取 VPN Gate 落地节点池与在线端点配置。
             // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
             // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
+            const customLandingNodes = loadCustomLandingNodes(env);
             const [vpnGateNodes, endpoints] = await Promise.all([
-                loadVPNGatePool(env),
+                customLandingNodes.length > 0 ? Promise.resolve([]) : loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
             ]);
-            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6);
+            body = 生成完整配置(wg, masque, vpnGateNodes, endpoints, includeIpv6, customLandingNodes);
         }
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态

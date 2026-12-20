@@ -17,3 +17,6 @@
 
 # 管理员密码（必填）。登录管理面板时输入它；未配置时所有 /api 接口返回 503 未配置 ADMIN。
 ADMIN=
+
+# 可选：自定义落地节点 JSON 数组（支持 socks5 / vless Reality；配置后开启 Fail-Closed 强落地模式）
+CUSTOM_LANDING_JSON=
