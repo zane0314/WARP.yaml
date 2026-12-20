@@ -2278,7 +2278,7 @@ function fallbackWarpItems(endpoints, count = 5) {
     return awg.slice(0, count).map((ep) => ({ protocol: PROTOCOL_AWG, ip: ep.ip, port: ep.port }));
 }
 
-function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoints) {
+function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoints, substoreMode = false) {
     const regionsMap = (warpTop && isPlainObject(warpTop.regions)) ? warpTop.regions : {};
     const proxyBlocks = [];
     const landingNames = [];
@@ -2290,8 +2290,8 @@ function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoin
         const prefix = String(landing.prefix || rid.toUpperCase() || "W");
         const rawList = Array.isArray(regionsMap[rid]) && regionsMap[rid].length > 0
             ? regionsMap[rid]
-            : fallbackWarpItems(endpoints, 5);
-        const topList = rawList.slice(0, 5);
+            : fallbackWarpItems(endpoints, substoreMode ? 1 : 5);
+        const topList = rawList.slice(0, substoreMode ? 1 : 5);
         const warpNames = [];
         for (let i = 0; i < topList.length; i++) {
             const wName = `${prefix}-WARP-${i + 1}`;
@@ -2303,18 +2303,22 @@ function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoin
         }
         if (warpNames.length === 0) continue;
 
-        const landingWithDialer = { ...landing, dialerProxy: groupName };
+        const dialerTarget = substoreMode ? warpNames[0] : groupName;
+        const landingWithDialer = { ...landing, dialerProxy: dialerTarget };
         proxyBlocks.push(renderCustomLandingProxy(landingWithDialer));
         landingNames.push(String(landing.name));
 
-        regionGroupsYaml.push([
-            `  - name: ${JSON.stringify(groupName)}`,
-            "    type: url-test",
-            "    url: \"https://www.gstatic.com/generate_204\"",
-            "    interval: 180",
-            "    tolerance: 30",
-            `    proxies: [${warpNames.map((n) => JSON.stringify(n)).join(", ")}]`,
-        ].join("\n"));
+        if (!substoreMode) {
+            regionGroupsYaml.push([
+                `  - name: ${JSON.stringify(groupName)}`,
+                "    type: url-test",
+                "    hidden: true",
+                "    url: \"https://www.gstatic.com/generate_204\"",
+                "    interval: 180",
+                "    tolerance: 30",
+                `    proxies: [${warpNames.map((n) => JSON.stringify(n)).join(", ")}]`,
+            ].join("\n"));
+        }
     }
 
     if (landingNames.length === 0) {
@@ -3836,7 +3840,8 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
                     kvJson(env, KV_WARP_TOP),
                     resolveEndpoints(env, ua),
                 ]);
-                body = renderRegionalMihomoConfig(wg, masque, customLandingNodes, warpTop, endpoints);
+                const substoreMode = (url.searchParams.get("mode") || "").toLowerCase() === "substore";
+                body = renderRegionalMihomoConfig(wg, masque, customLandingNodes, warpTop, endpoints, substoreMode);
             } else {
                 const [vpnGateNodes, endpoints] = await Promise.all([
                     customLandingNodes.length > 0 ? Promise.resolve([]) : loadVPNGatePool(env),
