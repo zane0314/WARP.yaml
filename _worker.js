@@ -2278,26 +2278,29 @@ function fallbackWarpItems(endpoints, count = 5) {
     return awg.slice(0, count).map((ep) => ({ protocol: PROTOCOL_AWG, ip: ep.ip, port: ep.port }));
 }
 
-function buildSingboxWireguardOutbound(wg, item, tag) {
+function buildSingboxWireguardEndpoint(wg, item, tag) {
     const ip = String(item.ip || "").trim();
     const port = Number(item.port);
     if (!ip || !Number.isInteger(port) || port < 1 || port > 65535) return null;
     const localAddr = [withMask(wg.v4 || "172.16.0.2", "/32")];
     if (wg.v6) localAddr.push(withMask(wg.v6, "/128"));
-    const ob = {
-        type: "wireguard",
-        tag,
-        server: ip,
-        server_port: port,
-        local_address: localAddr,
-        private_key: String(wg.privateKey || ""),
-        peer_public_key: WG_SERVER_PUBLIC_KEY,
-        mtu: 1280,
+    const peer = {
+        address: ip,
+        port,
+        public_key: WG_SERVER_PUBLIC_KEY,
+        allowed_ips: ["0.0.0.0/0", "::/0"],
     };
     if (Array.isArray(wg.reserved) && wg.reserved.length === 3) {
-        ob.reserved = wg.reserved.map((n) => Number(n) || 0);
+        peer.reserved = wg.reserved.map((n) => Number(n) || 0);
     }
-    return ob;
+    return {
+        type: "wireguard",
+        tag,
+        address: localAddr,
+        private_key: String(wg.privateKey || ""),
+        mtu: 1280,
+        peers: [peer],
+    };
 }
 
 function buildSingboxLandingOutbound(landing, detourTag) {
@@ -2350,7 +2353,7 @@ function renderRegionalSingboxConfig(wg, customLandings, warpTop, endpoints) {
     const landingTags = [];
     const landingOutbounds = [];
     const groupOutbounds = [];
-    const warpOutbounds = [];
+    const warpEndpoints = [];
 
     for (const landing of customLandings) {
         const rid = String(landing.id || "").toLowerCase();
@@ -2363,9 +2366,9 @@ function renderRegionalSingboxConfig(wg, customLandings, warpTop, endpoints) {
         const wTags = [];
         for (let i = 0; i < topList.length; i++) {
             const wTag = `${prefix}-WARP-${i + 1}`;
-            const wOb = buildSingboxWireguardOutbound(wg, topList[i], wTag);
-            if (wOb) {
-                warpOutbounds.push(wOb);
+            const wEp = buildSingboxWireguardEndpoint(wg, topList[i], wTag);
+            if (wEp) {
+                warpEndpoints.push(wEp);
                 wTags.push(wTag);
             }
         }
@@ -2394,15 +2397,13 @@ function renderRegionalSingboxConfig(wg, customLandings, warpTop, endpoints) {
         log: { level: "warn", timestamp: true },
         dns: {
             servers: [
-                { tag: "dns-remote", address: "https://1.1.1.1/dns-query", detour: "🏠 落地选择" },
-                { tag: "dns-direct", address: "223.5.5.5", detour: "direct" },
-            ],
-            rules: [
-                { outbound: "any", server: "dns-direct" },
+                { type: "https", tag: "dns-remote", server: "1.1.1.1", detour: "🏠 落地选择" },
+                { type: "udp", tag: "dns-direct", server: "223.5.5.5" },
             ],
             final: "dns-remote",
             strategy: "ipv4_only",
         },
+        endpoints: warpEndpoints,
         outbounds: [
             {
                 type: "selector",
@@ -2412,15 +2413,14 @@ function renderRegionalSingboxConfig(wg, customLandings, warpTop, endpoints) {
             },
             ...landingOutbounds,
             ...groupOutbounds,
-            ...warpOutbounds,
             { type: "direct", tag: "direct" },
-            { type: "block", tag: "block" },
         ],
         route: {
             rules: [
                 { ip_is_private: true, outbound: "direct" },
             ],
             final: "🏠 落地选择",
+            default_domain_resolver: "dns-direct",
             auto_detect_interface: true,
         },
     };
