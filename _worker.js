@@ -2278,6 +2278,155 @@ function fallbackWarpItems(endpoints, count = 5) {
     return awg.slice(0, count).map((ep) => ({ protocol: PROTOCOL_AWG, ip: ep.ip, port: ep.port }));
 }
 
+function buildSingboxWireguardOutbound(wg, item, tag) {
+    const ip = String(item.ip || "").trim();
+    const port = Number(item.port);
+    if (!ip || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const localAddr = [withMask(wg.v4 || "172.16.0.2", "/32")];
+    if (wg.v6) localAddr.push(withMask(wg.v6, "/128"));
+    const ob = {
+        type: "wireguard",
+        tag,
+        server: ip,
+        server_port: port,
+        local_address: localAddr,
+        private_key: String(wg.privateKey || ""),
+        peer_public_key: WG_SERVER_PUBLIC_KEY,
+        mtu: 1280,
+    };
+    if (Array.isArray(wg.reserved) && wg.reserved.length === 3) {
+        ob.reserved = wg.reserved.map((n) => Number(n) || 0);
+    }
+    return ob;
+}
+
+function buildSingboxLandingOutbound(landing, detourTag) {
+    const tag = String(landing.name);
+    if (landing.type === "socks5") {
+        const ob = {
+            type: "socks",
+            tag,
+            server: String(landing.server),
+            server_port: Number(landing.port),
+            version: "5",
+            detour: detourTag,
+        };
+        if (landing.username) ob.username = String(landing.username);
+        if (landing.password) ob.password = String(landing.password);
+        return ob;
+    }
+    if (landing.type === "vless") {
+        const ob = {
+            type: "vless",
+            tag,
+            server: String(landing.server),
+            server_port: Number(landing.port),
+            uuid: String(landing.uuid || ""),
+            detour: detourTag,
+        };
+        if (landing.flow) ob.flow = String(landing.flow);
+        if (landing.tls !== false) {
+            const tls = { enabled: true };
+            if (landing.servername) tls.server_name = String(landing.servername);
+            if (landing.clientFingerprint) {
+                tls.utls = { enabled: true, fingerprint: String(landing.clientFingerprint) };
+            }
+            if (landing.realityOpts && landing.realityOpts.publicKey) {
+                tls.reality = {
+                    enabled: true,
+                    public_key: String(landing.realityOpts.publicKey),
+                    short_id: String(landing.realityOpts.shortId || ""),
+                };
+            }
+            ob.tls = tls;
+        }
+        return ob;
+    }
+    return null;
+}
+
+function renderRegionalSingboxConfig(wg, customLandings, warpTop, endpoints) {
+    const regionsMap = (warpTop && isPlainObject(warpTop.regions)) ? warpTop.regions : {};
+    const landingTags = [];
+    const landingOutbounds = [];
+    const groupOutbounds = [];
+    const warpOutbounds = [];
+
+    for (const landing of customLandings) {
+        const rid = String(landing.id || "").toLowerCase();
+        const groupTag = String(landing.group || `${landing.name}-WARP`);
+        const prefix = String(landing.prefix || rid.toUpperCase() || "W");
+        const rawList = Array.isArray(regionsMap[rid]) && regionsMap[rid].length > 0
+            ? regionsMap[rid]
+            : fallbackWarpItems(endpoints, 5);
+        const topList = rawList.slice(0, 5);
+        const wTags = [];
+        for (let i = 0; i < topList.length; i++) {
+            const wTag = `${prefix}-WARP-${i + 1}`;
+            const wOb = buildSingboxWireguardOutbound(wg, topList[i], wTag);
+            if (wOb) {
+                warpOutbounds.push(wOb);
+                wTags.push(wTag);
+            }
+        }
+        if (wTags.length === 0) continue;
+
+        const lOb = buildSingboxLandingOutbound(landing, groupTag);
+        if (!lOb) continue;
+
+        landingTags.push(lOb.tag);
+        landingOutbounds.push(lOb);
+        groupOutbounds.push({
+            type: "urltest",
+            tag: groupTag,
+            outbounds: wTags,
+            url: "https://www.gstatic.com/generate_204",
+            interval: "3m",
+            tolerance: 30,
+        });
+    }
+
+    if (landingTags.length === 0) {
+        throw new Error("no valid regional landing nodes for sing-box");
+    }
+
+    const config = {
+        log: { level: "warn", timestamp: true },
+        dns: {
+            servers: [
+                { tag: "dns-remote", address: "https://1.1.1.1/dns-query", detour: "🏠 落地选择" },
+                { tag: "dns-direct", address: "223.5.5.5", detour: "direct" },
+            ],
+            rules: [
+                { outbound: "any", server: "dns-direct" },
+            ],
+            final: "dns-remote",
+            strategy: "ipv4_only",
+        },
+        outbounds: [
+            {
+                type: "selector",
+                tag: "🏠 落地选择",
+                outbounds: landingTags,
+                default: landingTags[0],
+            },
+            ...landingOutbounds,
+            ...groupOutbounds,
+            ...warpOutbounds,
+            { type: "direct", tag: "direct" },
+            { type: "block", tag: "block" },
+        ],
+        route: {
+            rules: [
+                { ip_is_private: true, outbound: "direct" },
+            ],
+            final: "🏠 落地选择",
+            auto_detect_interface: true,
+        },
+    };
+    return JSON.stringify(config, null, 2);
+}
+
 function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoints, substoreMode = false) {
     const regionsMap = (warpTop && isPlainObject(warpTop.regions)) ? warpTop.regions : {};
     const proxyBlocks = [];
@@ -3820,11 +3969,20 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
-    const shadowrocket = isShadowrocketUa(ua);
+    const targetParam = (url.searchParams.get("target") || "").toLowerCase();
+    const isSingbox = targetParam === "singbox" || targetParam === "sing-box";
+    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；?target=singbox 返回 sing-box JSON；其余 mihomo YAML
+    const shadowrocket = !isSingbox && isShadowrocketUa(ua);
     let body = "";
     try {
-        if (shadowrocket) {
+        if (isSingbox) {
+            const customLandingNodes = loadCustomLandingNodes(env);
+            const [warpTop, endpoints] = await Promise.all([
+                kvJson(env, KV_WARP_TOP),
+                resolveEndpoints(env, ua),
+            ]);
+            body = renderRegionalSingboxConfig(wg, customLandingNodes, warpTop, endpoints);
+        } else if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
@@ -3853,6 +4011,17 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
+    }
+    if (isSingbox) {
+        return new Response(body, {
+            status: 200,
+            headers: {
+                "content-type": "application/json; charset=utf-8",
+                "content-disposition": 'attachment; filename="warp-singbox.json"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        });
     }
     if (shadowrocket) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
