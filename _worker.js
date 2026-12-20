@@ -2439,8 +2439,8 @@ function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoin
         const prefix = String(landing.prefix || rid.toUpperCase() || "W");
         const rawList = Array.isArray(regionsMap[rid]) && regionsMap[rid].length > 0
             ? regionsMap[rid]
-            : fallbackWarpItems(endpoints, substoreMode ? 1 : 5);
-        const topList = rawList.slice(0, substoreMode ? 1 : 5);
+            : fallbackWarpItems(endpoints, substoreMode ? 1 : 8);
+        const topList = rawList.slice(0, substoreMode ? 1 : 8);
         const warpNames = [];
         for (let i = 0; i < topList.length; i++) {
             const wName = `${prefix}-WARP-${i + 1}`;

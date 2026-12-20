@@ -21,8 +21,8 @@ from typing import Any
 API_BASE = os.environ.get("WARP_API_BASE", "https://warp.179.cc.cd").rstrip("/")
 TOP_TOKEN = os.environ.get("WARP_TOP_TOKEN", "").strip()
 INTERVAL_SEC = int(os.environ.get("RETEST_INTERVAL_SEC", "21600"))
-TOP_N = int(os.environ.get("TOP_N", "5"))
-STAGE1_LIMIT = int(os.environ.get("STAGE1_LIMIT", "24"))
+TOP_N = int(os.environ.get("TOP_N", "8"))
+STAGE1_LIMIT = int(os.environ.get("STAGE1_LIMIT", "32"))
 MIHOMO_BIN = os.environ.get("MIHOMO_BIN", "/usr/local/bin/mihomo")
 TEST_URL = "https://www.gstatic.com/generate_204"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -320,15 +320,19 @@ def run_once() -> None:
     s1_ranked = sorted(s1_delays.items(), key=lambda kv: kv[1])
     log(f"Stage 1 done in {time.monotonic() - t0:.1f}s: {len(s1_ranked)}/{len(candidates)} alive")
 
-    # Pick diverse top candidates (at most 2 per IP)
+    # Pick diverse top candidates: at most 1 per (protocol, /24 subnet) so all alive subnets & MASQUE enter Stage 2
+    def subnet24(ip_str: str) -> str:
+        parts = ip_str.split(".")
+        return ".".join(parts[:3]) if len(parts) == 4 else ip_str
+
     shortlist: list[tuple[str, dict[str, Any], int]] = []
-    ip_counts: dict[str, int] = {}
+    seen_proto_sub: set[tuple[str, str]] = set()
     for cname, ms in s1_ranked:
         item = s1_map[cname]
-        ip = item["ip"]
-        if ip_counts.get(ip, 0) >= 2:
+        key = (item["protocol"], subnet24(item["ip"]))
+        if key in seen_proto_sub:
             continue
-        ip_counts[ip] = ip_counts.get(ip, 0) + 1
+        seen_proto_sub.add(key)
         shortlist.append((cname, item, ms))
         if len(shortlist) >= STAGE1_LIMIT:
             break
@@ -373,16 +377,28 @@ def run_once() -> None:
                 scored.append((d1 + 100, item))
         scored.sort(key=lambda x: x[0])
 
-        # Prefer distinct IPs first, then allow same IP different port if needed
+        # Strictly diversify by /24 subnet first so Wi-Fi/5G can always pick an Asia-routed subnet
         picked: list[dict[str, Any]] = []
-        used_ips: set[str] = set()
+        used_subnets: set[str] = set()
         for ms, item in scored:
-            if item["ip"] in used_ips:
+            sub = subnet24(item["ip"])
+            if sub in used_subnets:
                 continue
-            used_ips.add(item["ip"])
+            used_subnets.add(sub)
             picked.append({"protocol": item["protocol"], "ip": item["ip"], "port": item["port"], "ms": ms})
             if len(picked) >= TOP_N:
                 break
+        # Ensure at least 1 alive MASQUE_H3/MASQUE_H2 cross-protocol backup if available
+        if picked and not any(p["protocol"] != "AmneziaWG" for p in picked):
+            masque_best = next(((ms, it) for ms, it in scored if it["protocol"] != "AmneziaWG"), None)
+            if masque_best:
+                ms, it = masque_best
+                entry = {"protocol": it["protocol"], "ip": it["ip"], "port": it["port"], "ms": ms}
+                if len(picked) >= TOP_N:
+                    picked[-1] = entry
+                else:
+                    picked.append(entry)
+        # Backfill if fewer than TOP_N distinct subnets survived
         if len(picked) < TOP_N:
             used_eps = {(p["protocol"], p["ip"], p["port"]) for p in picked}
             for ms, item in scored:
