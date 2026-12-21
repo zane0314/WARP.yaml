@@ -2460,11 +2460,11 @@ function renderRegionalMihomoConfig(wg, masque, customLandings, warpTop, endpoin
         if (!substoreMode) {
             regionGroupsYaml.push([
                 `  - name: ${JSON.stringify(groupName)}`,
-                "    type: url-test",
+                "    type: fallback",
                 "    hidden: true",
                 "    url: \"https://www.gstatic.com/generate_204\"",
-                "    interval: 180",
-                "    tolerance: 30",
+                "    interval: 120",
+                "    lazy: false",
                 `    proxies: [${warpNames.map((n) => JSON.stringify(n)).join(", ")}]`,
             ].join("\n"));
         }
