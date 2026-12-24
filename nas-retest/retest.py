@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """NAS home-broadband full-subnet 5-round WARP end-to-end retest runner (HK / JP / TW / US).
 
 Features:
@@ -16,6 +15,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -97,7 +97,7 @@ def load_last_run() -> dict[str, list[dict[str, Any]]]:
             data = json.load(f)
         regions = data.get("regions")
         return regions if isinstance(regions, dict) else {}
-    except Exception:
+    except (OSError, ValueError, AttributeError):
         return {}
 
 
@@ -133,7 +133,7 @@ def build_full_subnet_candidates(
 
     # 2. AmneziaWG: guarantee every /24 subnet in ips.json is covered
     awg = endpoints.get("AmneziaWG") or {}
-    awg_ports = [int(p) for p in awg.get("ports", [4500, 500, 2408, 1701])]
+    awg_ports = [int(p) for p in (awg.get("ports") or [4500, 500, 2408, 1701])]
     for entry in awg.get("ips", []):
         s = str(entry).strip()
         if not s:
@@ -149,21 +149,32 @@ def build_full_subnet_candidates(
                 else:
                     # Also add 1 fresh challenger for incumbent subnets to discover faster hosts/ports
                     add("AmneziaWG", h, random.choice(awg_ports))
-            except Exception:
-                continue
+            except ValueError:
+                log(f"Skipping invalid subnet: {s}")
         elif ":" in s:
             h, p_str = s.rsplit(":", 1)
             if p_str.isdigit():
                 add("AmneziaWG", h, int(p_str))
 
-    # 3. MASQUE_H3: cover all fixed IPs (port 443 + 500 rotated)
+    # H3 feeds may list several fixed hosts per /24. Sample one new host per pool.
     m3 = endpoints.get("MASQUE_H3") or endpoints.get("MASQUE") or {}
-    m3_ports = [int(p) for p in m3.get("ports", [443, 500, 4500])][:2]
+    m3_ports = [int(p) for p in (m3.get("ports") or [443, 500])[:2]]
+    h3_nets: set[ipaddress.IPv4Network] = set()
+    retained = {r["ip"] for r in out if r["protocol"] == "MASQUE_H3"}
     for entry in m3.get("ips", []):
-        s = str(entry).strip()
-        if s and "/" not in s and ":" not in s:
-            if ("MASQUE_H3", subnet24(s)) not in covered_proto_sub:
-                add("MASQUE_H3", s, random.choice(m3_ports))
+        try:
+            net = ipaddress.IPv4Network(str(entry).strip(), strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen not in (24, 32):
+            continue
+        net = net.supernet(new_prefix=24)
+        if net in h3_nets:
+            continue
+        h3_nets.add(net)
+        hosts = [str(ip) for ip in net.hosts() if str(ip) not in retained]
+        if hosts:
+            add("MASQUE_H3", random.choice(hosts), random.choice(m3_ports))
 
     # 4. MASQUE_H2: cover all /24 subnets (port 443)
     m2 = endpoints.get("MASQUE_H2") or {}
@@ -175,8 +186,8 @@ def build_full_subnet_candidates(
                 h = str(net.network_address + random.randint(1, max(1, net.num_addresses - 2)))
                 if ("MASQUE_H2", subnet24(h)) not in covered_proto_sub:
                     add("MASQUE_H2", h, 443)
-            except Exception:
-                continue
+            except ValueError:
+                log(f"Skipping invalid subnet: {s}")
 
     return out
 
@@ -327,7 +338,7 @@ def run_mihomo_multi_round(
                     urllib.request.urlopen(f"http://127.0.0.1:{ctrl_port}/version", timeout=0.5).read()
                     ready = True
                     break
-                except Exception:
+                except (OSError, http.client.HTTPException):
                     time.sleep(0.15)
             if not ready:
                 raise RuntimeError("mihomo controller did not become ready")
@@ -340,7 +351,7 @@ def run_mihomo_multi_round(
                         d = json.loads(r.read().decode())
                         val = int(d.get("delay", 0))
                         return (n, val if val > 0 else None)
-                except Exception:
+                except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
                     return (n, None)
 
             samples: dict[str, list[int]] = {}
@@ -372,8 +383,17 @@ def score_samples(delays: list[int], total_rounds: int) -> tuple[int, int, int, 
     p50 = ordered[ok_count // 2]
     spread = ordered[-1] - ordered[0]
     fail_penalty = (total_rounds - ok_count) * 150
-    score = int(round(p50 + 0.5 * spread + fail_penalty))
+    score = round(p50 + 0.5 * spread + fail_penalty)
     return score, p50, spread, ok_count
+
+
+def shared_samples(names: list[str], samples: dict[str, list[int]]) -> list[int]:
+    """Landings sharing one Worker region must all qualify. Rank by the worse score."""
+    runs = [samples.get(name, []) for name in names]
+    if any(len(run) < max(2, MIN_OK_ROUNDS - 1) for run in runs):
+        return []
+    # A relaxed result on either landing disqualifies the pair from the strict pool.
+    return max(runs, key=lambda run: (len(run) < MIN_OK_ROUNDS, score_samples(run, SAMPLE_ROUNDS)[0]))
 
 
 def run_once() -> None:
@@ -384,7 +404,7 @@ def run_once() -> None:
         trace = urllib.request.urlopen("https://www.cloudflare.com/cdn-cgi/trace", timeout=8).read().decode()
         info = dict(line.split("=", 1) for line in trace.splitlines() if "=" in line)
         log(f"Egress check: ip={info.get('ip')} loc={info.get('loc')} warp={info.get('warp')}")
-    except Exception as e:
+    except (OSError, http.client.HTTPException, ValueError) as e:
         log(f"Egress check warning: {e}")
 
     cand_resp = api_request("GET", "/api/warp-candidates")
@@ -395,6 +415,8 @@ def run_once() -> None:
     prev_regions = load_last_run()
 
     candidates = build_full_subnet_candidates(endpoints, prev_regions)
+    fresh_h3 = [c["ip"] for c in candidates if c["protocol"] == "MASQUE_H3" and not c["incumbent"]]
+    log(f"H3 random challengers: {', '.join(fresh_h3)}")
     inc_cnt = sum(1 for c in candidates if c.get("incumbent"))
     log(
         f"Full-subnet candidates: {len(candidates)} "
@@ -404,17 +426,17 @@ def run_once() -> None:
 
     blocks: list[str] = []
     chain_names: list[str] = []
-    chain_meta: dict[str, tuple[str, dict[str, Any]]] = {}
+    region_chains: dict[str, dict[int, list[str]]] = {}
 
     for idx, item in enumerate(candidates):
         wname = f"W{idx}"
         blocks.append(build_warp_proxy_yaml(wname, item, wg, masque))
-        for landing in landings:
+        for landing_idx, landing in enumerate(landings):
             rid = str(landing["id"]).lower()
-            ch_name = f"C_{rid}_{wname}"
+            ch_name = f"C_{rid}_{landing_idx}_{wname}"
             blocks.append(build_landing_proxy_yaml(ch_name, landing, wname))
             chain_names.append(ch_name)
-            chain_meta[ch_name] = (rid, item)
+            region_chains.setdefault(rid, {}).setdefault(idx, []).append(ch_name)
 
     t0 = time.monotonic()
     all_samples = run_mihomo_multi_round(
@@ -426,9 +448,16 @@ def run_once() -> None:
     )
     log(f"5-round 2-hop probe done in {time.monotonic() - t0:.1f}s: {len(all_samples)}/{len(chain_names)} chains alive")
 
+    h3_chains = [
+        name for chains in region_chains.values() for idx, names in chains.items()
+        if candidates[idx]["protocol"] == "MASQUE_H3" and not candidates[idx]["incumbent"]
+        for name in names
+    ]
+    qualified = sum(len(all_samples.get(name, [])) >= MIN_OK_ROUNDS for name in h3_chains)
+    log(f"Fresh H3 chains with >= {MIN_OK_ROUNDS} successes: {qualified}/{len(h3_chains)}")
+
     regions_out: dict[str, list[dict[str, Any]]] = {}
-    for landing in landings:
-        rid = str(landing["id"]).lower()
+    for rid, chains in region_chains.items():
         prev_list = prev_regions.get(rid) or []
         prev_champ_ep: tuple[str, str, int] | None = None
         if prev_list and isinstance(prev_list[0], dict):
@@ -440,10 +469,9 @@ def run_once() -> None:
 
         strict_rows: list[dict[str, Any]] = []
         relaxed_rows: list[dict[str, Any]] = []
-        for ch_name, (crid, item) in chain_meta.items():
-            if crid != rid:
-                continue
-            delays = all_samples.get(ch_name)
+        for idx, names in chains.items():
+            item = candidates[idx]
+            delays = shared_samples(names, all_samples)
             if not delays:
                 continue
             score, p50, spread, ok_count = score_samples(delays, SAMPLE_ROUNDS)
@@ -554,7 +582,7 @@ def main() -> None:
     if not is_in_blackout(now_cst):
         try:
             run_once()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - keep the scheduler alive after a failed run
             log(f"ERROR on startup run: {e}")
     else:
         log("Startup inside nas-homebb-retest blackout window; waiting for next clear slot.")
@@ -565,7 +593,7 @@ def main() -> None:
         time.sleep(wait_sec)
         try:
             run_once()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - keep the scheduler alive after a failed run
             log(f"ERROR: {e}")
 
 
